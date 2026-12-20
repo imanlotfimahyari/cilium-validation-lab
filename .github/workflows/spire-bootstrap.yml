@@ -15,7 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {case: pod, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+          - {case: host-directory, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+          - {case: socket-only, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+          - {case: socket-and-uid, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+          - {case: socket-and-group, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
     env:
       CASE: ${{ matrix.case }}
       CES: ${{ matrix.ces }}
@@ -38,24 +41,54 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED"
-          # Lab only. Use a Pod-local socket directory writable by the SPIRE image UID.
-          sts=install/kubernetes/cilium/templates/spire/server/statefulset.yaml
-          sed -i '1i{{/* This file was not reviewed by a human before submission */}}' "$sts"
-          grep -q '^          path: /var/run/spire-server/sockets$' "$sts"
-          sed -i '/^        hostPath:$/,+2c\        emptyDir: {}' "$sts"
-          grep -q '^        emptyDir: {}$' "$sts"
+          # Compare the host directory, Pod-local volume and sidecar UID on fresh clusters.
+          if [[ $CASE != host-directory ]]; then
+            sts=install/kubernetes/cilium/templates/spire/server/statefulset.yaml
+            sed -i '1i{{/* This file was not reviewed by a human before submission */}}' "$sts"
+            grep -q '^          path: /var/run/spire-server/sockets$' "$sts"
+            sed -i '/^        hostPath:$/,+2c\        emptyDir: {}' "$sts"
+            grep -q '^        emptyDir: {}$' "$sts"
+          fi
           ctx=encryption.ztunnel.spire.install.server.podSecurityContext
+          options=()
+          if [[ $CASE != socket-only ]]; then options+=(--set "$ctx.runAsUser=1000"); fi
+          if [[ $CASE == socket-and-group ]]; then options+=(--set "$ctx.runAsGroup=1000" --set "$ctx.fsGroup=1000"); fi
           helm template cilium ./install/kubernetes/cilium -n kube-system --kube-version 1.37.0 \
             --set kubeProxyReplacement=true --set encryption.enabled=true --set encryption.type=ztunnel \
             --set encryption.ztunnel.ca.type=spire --set encryption.ztunnel.spire.install.enabled=true \
-            --set "$ctx.runAsUser=1000" --set "$ctx.runAsGroup=1000" --set "$ctx.fsGroup=1000" \
+            "${options[@]}" \
             --output-dir /tmp/render >/dev/null
           d=/tmp/render/cilium/templates/spire
           kubectl apply -f "$d/namespace.yaml"
           kubectl apply -f "$d/bundle-configmap.yaml" -f "$d/server" -f "$d/agent"
+          if [[ $CASE == host-directory ]]; then
+            for i in {1..35}; do
+              if kubectl -n cilium-spire exec spire-server-0 -c cilium-init -- sh -ec '
+                test "$(id -u)" = 1000
+                pid=$(pgrep -x spire-server)
+                dir=/proc/$pid/root/tmp/spire-server/private
+                test -d "$dir"
+                stat -c "Socket directory owner=%u group=%g mode=%a" "$dir"
+                test ! -w "$dir" && test ! -S "$dir/api.sock"
+              ' 2>/dev/null; then
+                echo 'Confirmed the host directory is not writable by UID 1000'
+                exit 0
+              fi
+              sleep 2
+            done
+            echo 'Could not confirm the permission failure'
+            exit 1
+          fi
           kubectl -n cilium-spire rollout status statefulset/spire-server --timeout=100s
           kubectl -n cilium-spire rollout status ds/spire-agent --timeout=95s
-          kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -socketPath /tmp/spire-server/private/api.sock -spiffeID spiffe://spiffe.cilium/cilium-operator | grep 'Found 1 entr'
+          for i in {1..20}; do
+            if kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -socketPath /tmp/spire-server/private/api.sock -spiffeID spiffe://spiffe.cilium/cilium-operator | grep 'Found 1 entr'; then
+              echo "PASS operator registration with $CASE"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
       - name: Record bootstrap state without credential data
         if: always()
         run: |
