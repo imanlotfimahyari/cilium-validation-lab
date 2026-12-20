@@ -1,0 +1,166 @@
+# This file was not reviewed by a human before submission
+name: Shared ServiceAccount registration in SPIRE
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/shared-spire.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {case: pod, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+    env:
+      CASE: ${{ matrix.case }}
+      CES: ${{ matrix.ces }}
+      EXPECTED: ${{ matrix.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/cilium
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Prepare kind configuration
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED" || exit 1
+          cat > /tmp/review-kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            kubeProxyMode: none
+          nodes:
+            - role: control-plane
+            - role: worker
+            - role: worker
+          YAML
+          command -v tcpdump || (sudo apt-get update && sudo apt-get install -y tcpdump)
+
+      - name: Build Cilium images locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          make DOCKER_DEV_ACCOUNT=review.local/cilium DOCKER_IMAGE_TAG=datapath DOCKER_FLAGS=--load             docker-cilium-image docker-operator-generic-image
+          docker image inspect review.local/cilium/cilium:datapath review.local/cilium/operator-generic:datapath >/dev/null
+
+      - name: Create the isolated kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: review
+          version: v0.33.0
+          kubectl_version: v1.37.0
+          node_image: docker.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          config: /tmp/review-kind.yaml
+          wait: 0
+
+      - name: Load Cilium images
+        run: |
+          kind load docker-image --name review review.local/cilium/cilium:datapath review.local/cilium/operator-generic:datapath
+
+      - name: Generate ztunnel bootstrap certificates
+        if: matrix.case != 'l2'
+        uses: ./.github/actions/ztunnel-certs
+
+      - name: Install reviewed Cilium on kind
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(
+            --set image.override=review.local/cilium/cilium:datapath
+            --set image.pullPolicy=IfNotPresent
+            --set operator.image.override=review.local/cilium/operator-generic:datapath
+            --set operator.image.pullPolicy=IfNotPresent
+            --set operator.replicas=1
+            --set kubeProxyReplacement=true
+            --set k8sServiceHost=review-control-plane
+            --set k8sServicePort=6443
+            --set ipam.mode=kubernetes
+            --set routingMode=native
+            --set autoDirectNodeRoutes=true
+            --set ipv4NativeRoutingCIDR=10.244.0.0/16
+            --set ciliumEndpointSlice.enabled="$CES"
+          )
+          flags+=(--set encryption.enabled=true --set encryption.type=ztunnel --set encryption.ztunnel.ca.type=spire --set encryption.ztunnel.spire.install.enabled=true)
+          helm upgrade --install cilium ./install/kubernetes/cilium -n kube-system "${flags[@]}"
+          kubectl -n kube-system rollout status ds/cilium --timeout=6m
+          kubectl -n kube-system rollout status deployment/cilium-operator --timeout=5m
+          if [[ $CASE != l2 ]]; then
+            kubectl -n kube-system rollout status ds/ztunnel-cilium --timeout=5m
+          fi
+      - name: Observe actual registration entries while two workloads share a ServiceAccount
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl -n cilium-spire rollout status statefulset/spire-server --timeout=6m
+          kubectl -n cilium-spire rollout status ds/spire-agent --timeout=5m
+          namespace=ztunnel-review
+          label=io.cilium/mtls-enabled
+          kubectl create namespace "$namespace"
+          kubectl -n "$namespace" create serviceaccount shared
+          kubectl -n "$namespace" create serviceaccount control
+          for pod in first second control; do
+            account=shared
+            if [[ $pod == control ]]; then account=control; fi
+            kubectl -n "$namespace" run "$pod" --image=busybox:1.37 --restart=Never \
+              --overrides="$(jq -nc --arg sa "$account" '{spec:{serviceAccountName:$sa}}')" --command -- sleep 1800
+          done
+          kubectl -n "$namespace" wait --for=condition=Ready pod --all --timeout=3m
+          kubectl -n "$namespace" get pod -o json | jq -e '[.items[].spec.serviceAccountName] | sort == ["control","shared","shared"]'
+          entry() {
+            local output
+            output=$(kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show \
+              -socketPath /tmp/spire-server/private/api.sock -spiffeID "spiffe://spiffe.cilium/ns/$namespace/sa/$1") || return 1
+            if grep -q 'Found 0 entries' <<< "$output"; then echo absent; return; fi
+            grep -q 'Found 1 entr' <<< "$output" || return 1
+            grep -Fq 'spiffe://spiffe.cilium/ztunnel' <<< "$output" || return 1
+            awk '/Entry ID/ {print $NF}' <<< "$output" | grep -E '^[[:xdigit:]-]{36}$'
+          }
+          wait_entry() {
+            local value
+            for attempt in {1..75}; do
+              if value=$(entry "$1") && [[ -n "$value" ]]; then
+                if [[ $2 == present && $value != absent ]] || [[ $2 == absent && $value == absent ]]; then
+                  echo "$value"; return 0
+                fi
+              fi
+              sleep 2
+            done
+            echo "Timed out expecting $1 to be $2" >&2
+            return 1
+          }
+          enroll() { kubectl -n "$namespace" label pod "$1" "$label=true"; }
+          withdraw() { kubectl -n "$namespace" label pod "$1" "$label-"; }
+          wait_entry shared absent >/dev/null
+          wait_entry control absent >/dev/null
+          echo 'PASS no registrations before opt-in'
+          enroll first
+          original=$(wait_entry shared present)
+          echo 'PASS first Pod registered its account'
+          enroll second
+          enroll control
+          wait_entry control present >/dev/null
+          test "$(entry shared)" = "$original"
+          echo 'PASS second Pod retained one registration with the original ID'
+          withdraw first
+          withdraw control
+          wait_entry control absent >/dev/null
+          for attempt in {1..6}; do test "$(entry shared)" = "$original"; sleep 2; done
+          echo 'PASS original ID retained after first withdrawal and control removed'
+          withdraw second
+          wait_entry shared absent >/dev/null
+          for attempt in {1..3}; do test "$(entry shared)" = absent; sleep 2; done
+          echo 'PASS shared registration removed after last withdrawal'
+      - name: Collect diagnostic state on failure
+        if: failure()
+        run: |
+          kubectl -n cilium-spire get sts,ds,pods,pvc || true
+          kubectl -n kube-system get ds,deploy || true
+          kubectl -n kube-system logs deploy/cilium-operator --tail=100 | grep -Ei 'enroll|spire|ztunnel' || true
+          kubectl -n cilium-spire get events --field-selector type=Warning | tail -15 || true
