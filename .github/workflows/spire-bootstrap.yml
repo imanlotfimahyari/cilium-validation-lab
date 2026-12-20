@@ -1,0 +1,61 @@
+# This file was not reviewed by a human before submission
+name: SPIRE chart bootstrap on standard kind networking
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/spire-bootstrap.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {case: pod, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+    env:
+      CASE: ${{ matrix.case }}
+      CES: ${{ matrix.ces }}
+      EXPECTED: ${{ matrix.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/cilium
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Create the isolated kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: review
+          version: v0.33.0
+          kubectl_version: v1.37.0
+          node_image: docker.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          wait: 120s
+      - name: Render only the SPIRE resources and check readiness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          helm template cilium ./install/kubernetes/cilium -n kube-system --kube-version 1.37.0 \
+            --set kubeProxyReplacement=true --set encryption.enabled=true --set encryption.type=ztunnel \
+            --set encryption.ztunnel.ca.type=spire --set encryption.ztunnel.spire.install.enabled=true \
+            --output-dir /tmp/render >/dev/null
+          d=/tmp/render/cilium/templates/spire
+          kubectl apply -f "$d/namespace.yaml"
+          kubectl apply -f "$d/bundle-configmap.yaml" -f "$d/server" -f "$d/agent"
+          kubectl -n cilium-spire rollout status statefulset/spire-server --timeout=100s
+          kubectl -n cilium-spire rollout status ds/spire-agent --timeout=95s
+          kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -socketPath /tmp/spire-server/private/api.sock -spiffeID spiffe://spiffe.cilium/cilium-operator | grep 'Found 1 entr'
+      - name: Record bootstrap state without credential data
+        if: always()
+        run: |
+          kubectl -n cilium-spire get sts,ds,pod,pvc || true
+          for c in spire-server cilium-init; do
+            kubectl -n cilium-spire logs spire-server-0 -c "$c" --tail=80 2>&1 | grep -Ei 'error|fail|warn|initializ|starting|invalid|unable|not found|ready|permission denied|configuration' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
+          done
+          for c in init spire-agent; do
+            kubectl -n cilium-spire logs ds/spire-agent -c "$c" --tail=25 2>&1 | grep -Ei 'error|fail|warn|invalid|unable|not found|waiting|timeout|timed out|denied' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
+          done
+          kubectl -n cilium-spire get events --field-selector type=Warning | tail -10 || true
