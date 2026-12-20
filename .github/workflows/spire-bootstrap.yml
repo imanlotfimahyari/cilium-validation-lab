@@ -40,7 +40,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           # Lab only. Use a Pod-local socket directory writable by the SPIRE image UID.
           sts=install/kubernetes/cilium/templates/spire/server/statefulset.yaml
-          sed -i '1i# This file was not reviewed by a human before submission' "$sts"
+          sed -i '1i{{/* This file was not reviewed by a human before submission */}}' "$sts"
           grep -q '^          path: /var/run/spire-server/sockets$' "$sts"
           sed -i '/^        hostPath:$/,+2c\        emptyDir: {}' "$sts"
           grep -q '^        emptyDir: {}$' "$sts"
