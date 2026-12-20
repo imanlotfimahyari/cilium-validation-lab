@@ -38,9 +38,17 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED"
+          # Lab only. Use a Pod-local socket directory writable by the SPIRE image UID.
+          sts=install/kubernetes/cilium/templates/spire/server/statefulset.yaml
+          sed -i '1i# This file was not reviewed by a human before submission' "$sts"
+          grep -q '^          path: /var/run/spire-server/sockets$' "$sts"
+          sed -i '/^        hostPath:$/,+2c\        emptyDir: {}' "$sts"
+          grep -q '^        emptyDir: {}$' "$sts"
+          ctx=encryption.ztunnel.spire.install.server.podSecurityContext
           helm template cilium ./install/kubernetes/cilium -n kube-system --kube-version 1.37.0 \
             --set kubeProxyReplacement=true --set encryption.enabled=true --set encryption.type=ztunnel \
             --set encryption.ztunnel.ca.type=spire --set encryption.ztunnel.spire.install.enabled=true \
+            --set "$ctx.runAsUser=1000" --set "$ctx.runAsGroup=1000" --set "$ctx.fsGroup=1000" \
             --output-dir /tmp/render >/dev/null
           d=/tmp/render/cilium/templates/spire
           kubectl apply -f "$d/namespace.yaml"
@@ -53,7 +61,7 @@ jobs:
         run: |
           kubectl -n cilium-spire get sts,ds,pod,pvc || true
           for c in spire-server cilium-init; do
-            kubectl -n cilium-spire logs spire-server-0 -c "$c" --tail=80 2>&1 | grep -Ei 'error|fail|warn|initializ|starting|invalid|unable|not found|ready|permission denied|configuration' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
+            kubectl -n cilium-spire logs spire-server-0 -c "$c" --tail=80 2>&1 | grep -Ei 'serving|stopping|ensuring|error|fail|warn|initializ|starting|invalid|unable|not found|ready|permission denied|configuration' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
           done
           for c in init spire-agent; do
             kubectl -n cilium-spire logs ds/spire-agent -c "$c" --tail=25 2>&1 | grep -Ei 'error|fail|warn|invalid|unable|not found|waiting|timeout|timed out|denied' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
