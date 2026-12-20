@@ -68,7 +68,7 @@ jobs:
         if: matrix.case != 'l2'
         uses: ./.github/actions/ztunnel-certs
 
-      - name: Install reviewed Cilium on kind
+      - name: Install the pinned Cilium draft with a Pod-local SPIRE socket
         shell: bash
         run: |
           set -euo pipefail
@@ -88,6 +88,14 @@ jobs:
             --set ciliumEndpointSlice.enabled="$CES"
           )
           flags+=(--set encryption.enabled=true --set encryption.type=ztunnel --set encryption.ztunnel.ca.type=spire --set encryption.ztunnel.spire.install.enabled=true)
+          # Lab only. Use a Pod-local socket directory writable by the SPIRE image UID.
+          sts=install/kubernetes/cilium/templates/spire/server/statefulset.yaml
+          sed -i '1i{{/* This file was not reviewed by a human before submission */}}' "$sts"
+          grep -q '^          path: /var/run/spire-server/sockets$' "$sts"
+          sed -i '/^        hostPath:$/,+2c\        emptyDir: {}' "$sts"
+          grep -q '^        emptyDir: {}$' "$sts"
+          ctx=encryption.ztunnel.spire.install.server.podSecurityContext
+          flags+=(--set "$ctx.runAsUser=1000" --set "$ctx.runAsGroup=1000" --set "$ctx.fsGroup=1000")
           helm upgrade --install cilium ./install/kubernetes/cilium -n kube-system "${flags[@]}"
           kubectl -n kube-system rollout status ds/cilium --timeout=6m
           kubectl -n kube-system rollout status deployment/cilium-operator --timeout=5m
@@ -163,4 +171,14 @@ jobs:
           kubectl -n cilium-spire get sts,ds,pods,pvc || true
           kubectl -n kube-system get ds,deploy || true
           kubectl -n kube-system logs deploy/cilium-operator --tail=100 | grep -Ei 'enroll|spire|ztunnel' || true
-          kubectl -n cilium-spire get events --field-selector type=Warning | tail -15 || true
+      - name: Record bootstrap state without credential data
+        if: failure()
+        run: |
+          kubectl -n cilium-spire get sts,ds,pod,pvc || true
+          for c in spire-server cilium-init; do
+            kubectl -n cilium-spire logs spire-server-0 -c "$c" --tail=80 2>&1 | grep -Ei 'serving|stopping|ensuring|error|fail|warn|initializ|starting|invalid|unable|not found|ready|permission denied|configuration' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
+          done
+          for c in init spire-agent; do
+            kubectl -n cilium-spire logs ds/spire-agent -c "$c" --tail=25 2>&1 | grep -Ei 'error|fail|warn|invalid|unable|not found|waiting|timeout|timed out|denied' | grep -Eiv 'password|private key|bearer|token=' | cut -c1-400 || true
+          done
+          kubectl -n cilium-spire get events --field-selector type=Warning | tail -10 || true
