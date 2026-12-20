@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - {case: host-directory, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
-          - {case: socket-only, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
+          - {case: socket-then-sidecar, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
           - {case: socket-and-uid, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
           - {case: socket-and-group, ces: 'true', ref: 0e74bd6a1847e9f6ce185be379d56083c836f03a}
     env:
@@ -51,7 +51,7 @@ jobs:
           fi
           ctx=encryption.ztunnel.spire.install.server.podSecurityContext
           options=()
-          if [[ $CASE != socket-only ]]; then options+=(--set "$ctx.runAsUser=1000"); fi
+          if [[ $CASE != socket-then-sidecar ]]; then options+=(--set "$ctx.runAsUser=1000"); fi
           if [[ $CASE == socket-and-group ]]; then options+=(--set "$ctx.runAsGroup=1000" --set "$ctx.fsGroup=1000"); fi
           helm template cilium ./install/kubernetes/cilium -n kube-system --kube-version 1.37.0 \
             --set kubeProxyReplacement=true --set encryption.enabled=true --set encryption.type=ztunnel \
@@ -81,6 +81,16 @@ jobs:
           fi
           kubectl -n cilium-spire rollout status statefulset/spire-server --timeout=100s
           kubectl -n cilium-spire rollout status ds/spire-agent --timeout=95s
+          if [[ $CASE == socket-then-sidecar ]]; then
+            for i in {1..5}; do
+              kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -socketPath /tmp/spire-server/private/api.sock -spiffeID spiffe://spiffe.cilium/cilium-operator | grep 'Found 0 entries'
+              sleep 3
+            done
+            echo 'Socket alone gave ready Pods without the operator entry'
+            kubectl -n cilium-spire patch statefulset spire-server --type=strategic \
+              -p '{"spec":{"template":{"spec":{"containers":[{"name":"cilium-init","securityContext":{"runAsUser":1000}}]}}}}'
+            kubectl -n cilium-spire rollout status statefulset/spire-server --timeout=150s
+          fi
           for i in {1..20}; do
             if kubectl -n cilium-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -socketPath /tmp/spire-server/private/api.sock -spiffeID spiffe://spiffe.cilium/cilium-operator | grep 'Found 1 entr'; then
               echo "PASS operator registration with $CASE"
